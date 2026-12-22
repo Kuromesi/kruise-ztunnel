@@ -804,7 +804,7 @@ impl ProxyStateManager {
         awaiting_ready: tokio::sync::watch::Sender<()>,
         cert_manager: Arc<SecretManager>,
     ) -> anyhow::Result<ProxyStateManager> {
-        let cert_fetcher = cert_fetcher::new(&config, cert_manager);
+        let cert_fetcher = cert_fetcher::new(&config, cert_manager.clone());
         let state: Arc<RwLock<ProxyState>> = Arc::new(RwLock::new(ProxyState::new(
             config.local_node.as_ref().map(strng::new),
         )));
@@ -819,6 +819,16 @@ impl ProxyStateManager {
                     xds::TRAFFIC_POLICY_TYPE,
                     updater.clone(),
                 );
+            if config.proxy_mode == config::ProxyMode::Dedicated {
+                // Different instances of the same workload can share a SPIFFE ID.
+                let mut current_uid = None;
+                builder = builder.with_workload_uid_handler(move |uid| {
+                    if uid != current_uid {
+                        cert_manager.invalidate();
+                        current_uid = uid;
+                    }
+                });
+            }
             if config.enable_sandbox_manager || config.sandbox_mode {
                 builder = if config.enable_sandbox_manager {
                     builder.with_on_demand_handler::<xds::agentio::sandbox::Sandbox>(
@@ -884,6 +894,71 @@ mod tests {
 
     use crate::{strng, test_helpers};
     use test_case::test_case;
+
+    #[test_case(config::ProxyMode::Dedicated; "dedicated")]
+    #[test_case(config::ProxyMode::Shared; "shared")]
+    #[tokio::test]
+    async fn workload_replacement_on_ads_reconnect(mode: config::ProxyMode) {
+        use crate::identity::{AuthSource, mock};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let (mut connections, mut cfg) = test_helpers::xds::AdsServer::spawn_config(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let rotate = |uid: &str, seq: u32| {
+            let claims = serde_json::json!({"kubernetes.io": {"pod": {"uid": uid}}, "jti": seq});
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let token = format!("header.{payload}.signature");
+            std::fs::write(&path, &token).unwrap();
+            token
+        };
+        rotate("first", 1);
+        cfg.auth = AuthSource::Token(path.clone(), "cluster".into());
+        cfg.proxy_mode = mode;
+        let mut registry = Registry::default();
+        let certs = mock::new_secret_manager(Duration::from_secs(3600));
+        let manager = ProxyStateManager::new(
+            Arc::new(cfg),
+            xds::Metrics::new(&mut registry),
+            Arc::new(proxy::Metrics::new(&mut registry)),
+            tokio::sync::watch::channel(()).0,
+            certs.clone(),
+        )
+        .await
+        .unwrap();
+        let task = tokio::spawn(manager.run());
+        let id = Identity::default();
+        let mut next_connection = async || {
+            tokio::time::timeout(Duration::from_secs(5), connections.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut connection = next_connection().await;
+        let initial = certs.fetch_certificate(&id).await.unwrap();
+        let invalidated = certs.cache_invalidated();
+
+        // A token renewal should keep both the certificate and its existing connections.
+        for (uid, seq) in [("first", 2), ("second", 3)] {
+            let token = rotate(uid, seq);
+            connection
+                .tx
+                .send(Err(tonic::Status::unavailable("reconnect")))
+                .await
+                .unwrap();
+            connection = next_connection().await;
+            assert_eq!(
+                connection.metadata.get("authorization").unwrap(),
+                format!("Bearer {token}").as_str()
+            );
+
+            let replaced = mode == config::ProxyMode::Dedicated && uid == "second";
+            assert_eq!(invalidated.is_cancelled(), replaced);
+            let current = certs.fetch_certificate(&id).await.unwrap();
+            assert_eq!(Arc::ptr_eq(&initial, &current), !replaced);
+        }
+        task.abort();
+    }
 
     #[tokio::test]
     async fn sandbox_discovery_allows_shared_startup_without_workload_or_xds_address() {

@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use tokio::sync::watch;
 
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, trace};
 
 use crate::baggage::Baggage;
@@ -39,6 +40,24 @@ use crate::proxy::h2::H2Stream;
 use crate::proxy::h2::client::{H2ConnectClient, WorkloadKey};
 use pingora_pool;
 use tokio::io;
+
+#[derive(Clone)]
+struct PooledConnection {
+    client: H2ConnectClient,
+    invalidated: CancellationToken,
+}
+
+impl PooledConnection {
+    async fn send_request(
+        &mut self,
+        request: http::Request<()>,
+    ) -> Result<(H2Stream, Option<Baggage>), Error> {
+        if self.invalidated.is_cancelled() {
+            return Err(crate::identity::Error::Forgotten.into());
+        }
+        self.client.send_request(request).await
+    }
+}
 
 // A relatively nonstandard HTTP/2 connection pool designed to allow multiplexing proxied workload connections
 // over a (smaller) number of HTTP/2 mTLS tunnels.
@@ -60,7 +79,7 @@ struct PoolState {
     timeout_tx: watch::Sender<bool>, // This is already impl clone? rustc complains that it isn't, tho
     // this is effectively just a convenience data type - a rwlocked hashmap with keying and LRU drops
     // and has no actual hyper/http/connection logic.
-    connected_pool: Arc<pingora_pool::ConnectionPool<H2ConnectClient>>,
+    connected_pool: Arc<pingora_pool::ConnectionPool<PooledConnection>>,
     // this must be an atomic/concurrent-safe list-of-locks, so we can lock per-key, not globally, and avoid holding up all conn attempts
     established_conn_writelock: flurry::HashMap<u64, Option<Arc<Mutex<()>>>>,
     pool_unused_release_timeout: Duration,
@@ -79,9 +98,11 @@ struct ConnSpawner {
 
 // Does nothing but spawn new conns when asked
 impl ConnSpawner {
-    async fn new_pool_conn(&self, key: WorkloadKey) -> Result<H2ConnectClient, Error> {
+    async fn new_pool_conn(&self, key: WorkloadKey) -> Result<PooledConnection, Error> {
         debug!("spawning new pool conn for {}", key);
 
+        // Subscribe before fetching the certificate so invalidation covers the handshake.
+        let invalidated = self.local_workload.credentials_invalidated();
         let cert = self.local_workload.fetch_certificate().await?;
         let connector = cert.outbound_connector(key.dst_id.clone())?;
         let tcp_stream = super::freebind_connect(None, key.dst, self.socket_factory.as_ref())
@@ -93,14 +114,17 @@ impl ConnSpawner {
 
         let tls_stream = connector.connect(tcp_stream).await?;
         trace!("connector connected, handshaking");
-        let sender = h2::client::spawn_connection(
+        let client = h2::client::spawn_connection(
             self.cfg.clone(),
             tls_stream,
             self.timeout_rx.clone(),
             key,
         )
         .await?;
-        Ok(sender)
+        Ok(PooledConnection {
+            client,
+            invalidated,
+        })
     }
 }
 
@@ -125,8 +149,8 @@ impl PoolState {
     //
     // Note that this simply removes the client ref from this pool - if other things hold client/streamrefs refs,
     // they must also drop those before the underlying connection is fully closed.
-    fn maybe_checkin_conn(&self, conn: H2ConnectClient, pool_key: pingora_pool::ConnectionMeta) {
-        if conn.will_be_at_max_streamcount() {
+    fn maybe_checkin_conn(&self, conn: PooledConnection, pool_key: pingora_pool::ConnectionMeta) {
+        if conn.client.will_be_at_max_streamcount() {
             debug!(
                 "checked out connection for {:?} is now at max streamcount; removing from pool",
                 pool_key
@@ -160,7 +184,7 @@ impl PoolState {
         &self,
         hash_key: &u64,
         workload_key: &WorkloadKey,
-    ) -> Result<Option<H2ConnectClient>, Error> {
+    ) -> Result<Option<PooledConnection>, Error> {
         match self.connected_pool.get(hash_key) {
             None => Ok(None),
             Some(conn) => match Self::enforce_key_integrity(conn, workload_key) {
@@ -176,10 +200,10 @@ impl PoolState {
     //
     // this is a final safety check for collisions, we will throw up our hands and refuse to return the conn
     fn enforce_key_integrity(
-        conn: H2ConnectClient,
+        conn: PooledConnection,
         expected_key: &WorkloadKey,
-    ) -> Result<H2ConnectClient, Error> {
-        match conn.is_for_workload(expected_key) {
+    ) -> Result<PooledConnection, Error> {
+        match conn.client.is_for_workload(expected_key) {
             Ok(()) => Ok(conn),
             Err(e) => Err(e),
         }
@@ -207,7 +231,7 @@ impl PoolState {
         &self,
         workload_key: &WorkloadKey,
         pool_key: &pingora_pool::ConnectionMeta,
-    ) -> Result<Option<H2ConnectClient>, Error> {
+    ) -> Result<Option<PooledConnection>, Error> {
         let inner_conn_lock = {
             trace!("getting keyed lock out of lockmap");
             let guard = self.established_conn_writelock.guard();
@@ -269,7 +293,7 @@ impl PoolState {
         &self,
         workload_key: &WorkloadKey,
         pool_key: &pingora_pool::ConnectionMeta,
-    ) -> Result<Option<H2ConnectClient>, Error> {
+    ) -> Result<Option<PooledConnection>, Error> {
         let found_conn = {
             trace!("pool connect outer map - take guard");
             let guard = self.established_conn_writelock.guard();
@@ -294,7 +318,7 @@ impl PoolState {
         let returned_connection = loop {
             match self.guarded_get(&pool_key.key, workload_key)? {
                 Some(mut existing) => {
-                    if !existing.ready_to_use() {
+                    if existing.invalidated.is_cancelled() || !existing.client.ready_to_use() {
                         // We checked this out, and will not check it back in
                         // Loop again to find another/make a new one
                         debug!(
@@ -373,8 +397,13 @@ impl WorkloadHBONEPool {
         workload_key: &WorkloadKey,
         request: http::Request<()>,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
-        let mut connection = self.connect(workload_key).await?;
-
+        // A stale handshake may still hold the lock for this destination.
+        let invalidated = self.state.spawner.local_workload.credentials_invalidated();
+        let mut connection = tokio::select! {
+            biased;
+            _ = invalidated.cancelled() => return Err(crate::identity::Error::Forgotten.into()),
+            connection = self.connect(workload_key) => connection?,
+        };
         connection.send_request(request).await
     }
 
@@ -384,7 +413,7 @@ impl WorkloadHBONEPool {
     //
     // If many `connects` request a connection to the same dest at once, all will wait until exactly
     // one connection is created, before deciding if they should create more or just use that one.
-    async fn connect(&mut self, workload_key: &WorkloadKey) -> Result<H2ConnectClient, Error> {
+    async fn connect(&mut self, workload_key: &WorkloadKey) -> Result<PooledConnection, Error> {
         trace!("pool connect START");
         // TODO BML this may not be collision resistant, or a fast hash. It should be resistant enough for workloads tho.
         // We are doing a deep-equals check at the end to mitigate any collisions, will see about bumping Pingora
@@ -590,6 +619,53 @@ mod test {
         // Once we drop the pool, we should drop the connections as well
         drop(pool);
         assert_opens_drops!(srv, 1, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidated_credentials_retire_pooled_connections() {
+        let (mut pool, mut srv) = setup_test(3).await;
+        let manager = pool.state.spawner.local_workload.full_cert_manager.clone();
+        let key = key(&srv, 2);
+
+        let (stop, active) = drain::new();
+        spawn_persistent_client(pool.clone(), key.clone(), srv.addr, active).await;
+        test_client(pool.clone(), key.clone(), srv.addr).await;
+        assert_opens_drops!(srv, 1, 0);
+
+        let mut checked_out = pool.connect(&key).await.unwrap();
+        manager.invalidate();
+        assert!(matches!(
+            checked_out.send_request(http::Request::new(())).await,
+            Err(Error::Identity(identity::Error::Forgotten))
+        ));
+        drop(checked_out);
+        test_client(pool.clone(), key, srv.addr).await;
+        assert_opens_drops!(srv, 2, 0);
+        stop.start_drain_and_wait(drain::DrainMode::Immediate).await;
+        assert_opens_drops!(srv, 2, 1);
+    }
+
+    #[tokio::test]
+    async fn invalidated_credentials_cancel_stalled_handshake() {
+        let (mut pool, srv) = setup_test(3).await;
+        let manager = pool.state.spawner.local_workload.full_cert_manager.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut key = key(&srv, 2);
+        key.dst = listener.local_addr().unwrap();
+
+        let pending = pool.send_request_pooled(&key, http::Request::new(()));
+        tokio::pin!(pending);
+        let _socket = tokio::select! {
+            accepted = listener.accept() => accepted.unwrap(),
+            _ = &mut pending => panic!("unexpected handshake completion"),
+        };
+        manager.invalidate();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), pending)
+                .await
+                .unwrap(),
+            Err(Error::Identity(identity::Error::Forgotten))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

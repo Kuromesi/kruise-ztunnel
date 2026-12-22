@@ -215,6 +215,7 @@ pub struct Config {
     address: String,
     tls_builder: Box<dyn tls::ControlPlaneClientCertProvider>,
     auth: identity::AuthSource,
+    on_workload_uid: Option<Box<dyn FnMut(Option<Strng>) + Send + Sync>>,
     proxy_metadata: HashMap<String, String>,
     handlers: HashMap<Strng, Box<dyn RawHandler>>,
     initial_requests: Vec<DeltaDiscoveryRequest>,
@@ -270,6 +271,7 @@ impl Config {
                 .expect("xds_address must be set to use xds"),
             tls_builder,
             auth: config.auth.clone(),
+            on_workload_uid: None,
             handlers: HashMap::new(),
             initial_requests: Vec::new(),
             on_demand: config.xds_on_demand,
@@ -287,6 +289,14 @@ impl Config {
         let no_on_demand = f.no_on_demand();
         self.with_handler(type_url.clone(), f)
             .watch(type_url, no_on_demand)
+    }
+
+    pub(crate) fn with_workload_uid_handler(
+        mut self,
+        handler: impl FnMut(Option<Strng>) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_workload_uid = Some(Box::new(handler));
+        self
     }
 
     /// Demand only this resource type, independently of Workload discovery mode.
@@ -681,9 +691,20 @@ impl AdsClient {
         };
 
         let addr = self.config.address.clone();
+        let auth = match &mut self.config.on_workload_uid {
+            Some(on_workload_uid) => {
+                let (auth, uid) =
+                    self.config.auth.snapshot().await.map_err(|e| {
+                        tonic::Status::unavailable(format!("workload credential: {e}"))
+                    })?;
+                on_workload_uid(uid);
+                auth
+            }
+            None => self.config.auth.clone(),
+        };
         let tls_grpc_channel = tls::grpc_connector(
             self.config.address.clone(),
-            self.config.auth.clone(),
+            auth,
             self.config
                 .tls_builder
                 .fetch_cert(self.config.alt_hostname.clone())
@@ -890,6 +911,7 @@ mod tests {
 
     use prost::Message;
     use prost_types::Any;
+    use test_case::test_case;
     use textnonce::TextNonce;
     use tokio::time::sleep;
 
@@ -911,6 +933,46 @@ mod tests {
 
     const POLL_RATE: Duration = Duration::from_millis(2);
     const TEST_TIMEOUT: Duration = Duration::from_millis(100);
+
+    #[test_case(None; "missing_token")]
+    #[test_case(Some(""); "empty_token")]
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_workload_credential_backs_off(token: Option<&str>) {
+        let (mut connections, mut client, _state, _ready) = AdsServer::spawn(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        if let Some(token) = token {
+            std::fs::write(&path, token).unwrap();
+        }
+        client.config.auth = identity::AuthSource::Token(path.clone(), "cluster".into());
+        // Rotation after the snapshot must not change this connection's header.
+        let next = path.clone();
+        client.config.on_workload_uid = Some(Box::new(move |uid| {
+            assert_eq!(uid, None);
+            std::fs::write(&next, "next").unwrap();
+        }));
+
+        for previous in [INITIAL_BACKOFF, INITIAL_BACKOFF * 2, MAX_BACKOFF] {
+            let started = tokio::time::Instant::now();
+            let expected = (previous * 2).min(MAX_BACKOFF);
+            assert_eq!(client.run_loop(previous).await, expected);
+            assert!(started.elapsed() >= expected);
+        }
+        assert!(connections.try_recv().is_err());
+
+        tokio::time::resume();
+        std::fs::write(&path, "opaque.v2.key").unwrap();
+        let task = tokio::spawn(client.run());
+        let connection = tokio::time::timeout(Duration::from_secs(5), connections.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            connection.metadata.get("authorization").unwrap(),
+            "Bearer opaque.v2.key"
+        );
+        task.abort();
+    }
 
     async fn verify_address(
         ip: IpAddr,

@@ -1,4 +1,5 @@
 // Copyright Istio Authors
+// Modifications Copyright 2026 The Kruise Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,7 +22,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::config::ProxyMode;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 use prometheus_client::encoding::{EncodeLabelValue, LabelValueEncoder};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -208,7 +211,7 @@ impl PartialOrd for PendingPriority {
 
 // Implements the actual logic behind SecretManager.
 struct Worker {
-    client: Box<dyn CaClientTrait>,
+    client: Arc<dyn CaClientTrait>,
     // For now, certificates contain SystemTime so we need to convert it to Instant. Using Converter
     // allows us to work on Instants without referring to the current SystemTime, which allows for
     // time control in unit tests.
@@ -222,27 +225,6 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(
-        client: Box<dyn CaClientTrait>,
-        requests: mpsc::Receiver<Request>,
-        cfg: SecretManagerConfig,
-    ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
-        if cfg.concurrency == 0 {
-            panic!("concurrency cannot be 0, operations would block forever");
-        }
-        let worker = Arc::new(Self {
-            client,
-            time_conv: cfg.time_conv,
-            concurrency: cfg.concurrency,
-            certs: Default::default(),
-        });
-
-        // Process requests in the background. The task will terminate on its own when the
-        // identities channel is dropped.
-        let w = worker.clone();
-        (worker, tokio::spawn(async move { w.run(requests).await }))
-    }
-
     async fn has_id(&self, id: &Identity) -> bool {
         self.certs.lock().await.contains_key(id)
     }
@@ -533,6 +515,11 @@ fn push_increase<TKey: Hash + Eq, TPriority: Ord>(
 /// SecretManager provides a wrapper around a CaClient with caching.
 #[derive(Clone)]
 pub struct SecretManager {
+    cache: Arc<ArcSwap<CertificateCache>>,
+}
+
+struct CertificateCache {
+    invalidated: CancellationToken,
     worker: Arc<Worker>,
     // Channel to which certificate requests are sent to. The Identity for which request is being
     // sent for must have a corresponding entry in the worker's certs map (which is where the
@@ -566,7 +553,7 @@ impl SecretManager {
 
     pub fn new_with_client<C: 'static + CaClientTrait>(client: C) -> Self {
         Self::new_internal(
-            Box::new(client),
+            Arc::new(client),
             SecretManagerConfig {
                 time_conv: crate::time::Converter::new(),
                 concurrency: 8,
@@ -576,18 +563,69 @@ impl SecretManager {
     }
 
     fn new_internal(
-        client: Box<dyn CaClientTrait>,
+        client: Arc<dyn CaClientTrait>,
         cfg: SecretManagerConfig,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (tx, rx) = mpsc::channel(10);
-        let (worker, handle) = Worker::new(client, rx, cfg);
-        (
-            Self {
-                worker,
-                requests: tx,
-            },
-            handle,
-        )
+        let (cache, handle) = CertificateCache::new(client, cfg);
+        (Self::from_cache(cache), handle)
+    }
+
+    fn from_cache(cache: CertificateCache) -> Self {
+        Self {
+            cache: Arc::new(ArcSwap::from_pointee(cache)),
+        }
+    }
+
+    /// Share existing certificates until either cache is invalidated.
+    pub(crate) fn fork(&self) -> Self {
+        let current = self.cache.load();
+        Self::from_cache(CertificateCache {
+            worker: current.worker.clone(),
+            requests: current.requests.clone(),
+            invalidated: CancellationToken::new(),
+        })
+    }
+
+    /// A worker coalesces requests by SPIFFE ID. Use a fresh one so outstanding
+    /// signing requests can only populate the old cache.
+    pub(crate) fn invalidate(&self) {
+        let current = self.cache.load();
+        let worker = &current.worker;
+        let cfg = SecretManagerConfig {
+            time_conv: worker.time_conv.clone(),
+            concurrency: worker.concurrency,
+        };
+        let (cache, _) = CertificateCache::new(worker.client.clone(), cfg);
+        self.cache.swap(Arc::new(cache)).invalidated.cancel();
+    }
+
+    pub(crate) fn cache_invalidated(&self) -> CancellationToken {
+        self.cache.load().invalidated.clone()
+    }
+}
+
+impl CertificateCache {
+    fn new(
+        client: Arc<dyn CaClientTrait>,
+        cfg: SecretManagerConfig,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        if cfg.concurrency == 0 {
+            panic!("concurrency cannot be 0, operations would block forever");
+        }
+        let worker = Arc::new(Worker {
+            client,
+            time_conv: cfg.time_conv,
+            concurrency: cfg.concurrency,
+            certs: Default::default(),
+        });
+        let (requests, rx) = mpsc::channel(10);
+        let cache = Self {
+            worker: worker.clone(),
+            requests,
+            invalidated: CancellationToken::new(),
+        };
+        // The worker exits when its last request sender is dropped.
+        (cache, tokio::spawn(async move { worker.run(rx).await }))
     }
 
     async fn post(&self, req: Request) {
@@ -633,6 +671,8 @@ impl SecretManager {
     ) -> Result<Arc<tls::WorkloadCertificate>, Error> {
         loop {
             tokio::select! {
+                biased;
+                _ = self.invalidated.cancelled() => return Err(Error::Forgotten),
                 // Wait for the initial value if not ready yet.
                 res = rx.changed() => match res {
                     Ok(()) => match *rx.borrow() {
@@ -651,16 +691,16 @@ impl SecretManager {
             }
         }
     }
+}
 
+impl SecretManager {
     pub async fn fetch_certificate_pri(
         &self,
         id: &Identity,
         pri: Priority,
     ) -> Result<Arc<tls::WorkloadCertificate>, Error> {
-        // This method is intentionally left simple, since unit tests are based on start_fetch
-        // and wait. Any changes should go to one of those two methods, and if that proves
-        // impossible - unit testing strategy may need to be rethinked.
-        self.wait(self.start_fetch(id, pri).await?).await
+        let cache = self.cache.load_full();
+        cache.wait(cache.start_fetch(id, pri).await?).await
     }
 
     pub async fn fetch_certificate(
@@ -673,8 +713,9 @@ impl SecretManager {
     pub async fn forget_certificate(&self, id: &Identity) {
         // TODO: consider keeping the cert around for a minute or so to avoid churn
         // We would ideally drop any pending or new requests to rotate.
-        if self.worker.certs.lock().await.remove(id).is_some() {
-            self.post(Request::Forget(id.clone())).await;
+        let cache = self.cache.load_full();
+        if cache.worker.certs.lock().await.remove(id).is_some() {
+            cache.post(Request::Forget(id.clone())).await;
         }
     }
 
@@ -682,7 +723,7 @@ impl SecretManager {
     // but due to locking that would require a self-referential type.
     pub async fn collect_certs<R>(&self, f: impl Fn(&Identity, &CertState) -> R) -> Vec<R> {
         let mut ret = Vec::new();
-        for (id, chan) in self.worker.certs.lock().await.iter() {
+        for (id, chan) in self.cache.load_full().worker.certs.lock().await.iter() {
             ret.push(f(id, &chan.rx.borrow()));
         }
         ret
@@ -734,7 +775,7 @@ pub mod mock {
         });
         Arc::new(
             SecretManager::new_internal(
-                Box::new(client),
+                Arc::new(client),
                 super::SecretManagerConfig {
                     time_conv,
                     concurrency: 2,
@@ -746,7 +787,7 @@ pub mod mock {
 
     impl SecretManager {
         pub async fn cache_len(&self) -> usize {
-            self.worker.certs.lock().await.len()
+            self.cache.load_full().worker.certs.lock().await.len()
         }
     }
 }
@@ -904,7 +945,7 @@ mod tests {
             cert_lifetime: 2 * CERT_HALFLIFE,
         });
         let (secret_manager, worker) = SecretManager::new_internal(
-            Box::new(caclient.clone()),
+            Arc::new(caclient.clone()),
             SecretManagerConfig {
                 time_conv,
                 concurrency,
@@ -958,9 +999,9 @@ mod tests {
             // (which happens in CaClient). This is technically not needed before the first
             // SecretManager call but putting it here makes for simpler computation later on.
             tokio::time::sleep(NANOSEC).await;
-            let sm = test.secret_manager.clone();
-            let rx = sm.start_fetch(&id, pri).await.unwrap();
-            tasks.push(tokio::spawn(async move { sm.wait(rx).await }));
+            let cache = test.secret_manager.cache.load_full();
+            let rx = cache.start_fetch(&id, pri).await.unwrap();
+            tasks.push(tokio::spawn(async move { cache.wait(rx).await }));
             // Now the request has either started (for the first request) or is queued in the
             // background worker.
         }
@@ -1056,31 +1097,71 @@ mod tests {
         test.tear_down().await;
     }
 
+    #[tokio::test]
+    async fn invalidation_is_local_to_the_fork() {
+        let shared = mock::new_secret_manager(SEC * 60);
+        let first = shared.fork();
+        let other = shared.fork();
+        let id = Identity::default();
+        let original = shared.fetch_certificate(&id).await.unwrap();
+        let invalidated = first.cache_invalidated();
+        assert!(Arc::ptr_eq(
+            &original,
+            &first.fetch_certificate(&id).await.unwrap()
+        ));
+
+        first.invalidate();
+        assert!(invalidated.is_cancelled());
+        assert_eq!(first.cache_len().await, 0);
+        for unchanged in [shared.as_ref(), &other] {
+            assert!(!unchanged.cache_invalidated().is_cancelled());
+            assert!(Arc::ptr_eq(
+                &original,
+                &unchanged.fetch_certificate(&id).await.unwrap()
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalidate_during_signing() {
+        let test = setup(1);
+        let id = identity("same-spiffe-id");
+        let manager = &test.secret_manager;
+        {
+            let old = manager.fetch_certificate(&id);
+            tokio::pin!(old);
+            assert!(futures::poll!(&mut old).is_pending());
+            tokio::time::sleep(NANOSEC).await;
+
+            manager.invalidate();
+            assert_matches!(old.await, Err(Error::Forgotten));
+        }
+        let new = manager.fetch_certificate(&id).await.unwrap();
+        assert_eq!(test.caclient.fetches().await.len(), 2);
+        assert!(Arc::ptr_eq(
+            &new,
+            &manager.fetch_certificate(&id).await.unwrap()
+        ));
+        test.tear_down().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_duplicate_requests() {
         let test = setup(1);
         let id = identity("id1");
+        let cache = test.secret_manager.cache.load_full();
         let mut rxs = Vec::new();
         for _ in 1..5 {
-            let rx = test
-                .secret_manager
-                .start_fetch(&id, Priority::RealTime)
-                .await
-                .unwrap();
-            rxs.push(rx);
+            rxs.push(cache.start_fetch(&id, Priority::RealTime).await.unwrap());
         }
         let mut rxs_iter = rxs.into_iter();
-        let want = test
-            .secret_manager
-            .wait(rxs_iter.next().unwrap())
-            .await
-            .unwrap();
+        let want = cache.wait(rxs_iter.next().unwrap()).await.unwrap();
         for rx in rxs_iter {
-            let got = test.secret_manager.wait(rx).await.unwrap();
+            let got = cache.wait(rx).await.unwrap();
             assert!(Arc::ptr_eq(&want, &got));
         }
         assert_eq!(test.caclient.fetches().await.len(), 1);
-
+        drop(cache);
         test.tear_down().await;
     }
 
@@ -1162,7 +1243,13 @@ mod tests {
     async fn test_get_existing_cert_info_basic() {
         let test = setup(1);
         let id = identity("basic-test");
-        let info = test.secret_manager.worker.get_existing_cert_info(&id).await;
+        let info = test
+            .secret_manager
+            .cache
+            .load_full()
+            .worker
+            .get_existing_cert_info(&id)
+            .await;
         assert!(info.is_none());
 
         // cleanup

@@ -234,6 +234,10 @@ pub struct LocalWorkloadInformation {
 }
 
 impl LocalWorkloadInformation {
+    fn credentials_invalidated(&self) -> tokio_util::sync::CancellationToken {
+        self.full_cert_manager.cache_invalidated()
+    }
+
     pub fn new(
         wi: Arc<WorkloadInfo>,
         state: DemandProxyState,

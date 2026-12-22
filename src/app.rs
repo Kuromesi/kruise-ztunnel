@@ -37,6 +37,12 @@ pub async fn build_with_cert(
     config: Arc<config::Config>,
     cert_manager: Arc<SecretManager>,
 ) -> anyhow::Result<Bound> {
+    // A dedicated proxy may invalidate its own certificates after a workload replacement.
+    let cert_manager = match config.proxy_mode {
+        config::ProxyMode::Dedicated => Arc::new(cert_manager.fork()),
+        config::ProxyMode::Shared => cert_manager,
+    };
+
     // Start the data plane worker pool.
     let data_plane_pool = new_data_plane_pool(config.num_worker_threads);
 
