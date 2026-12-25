@@ -28,6 +28,7 @@ use super::metrics::Metrics;
 use super::{DEFAULT_FIREWALL_DEBOUNCE_INTERVAL, DEFAULT_FIREWALL_MAX_DEBOUNCE_TIME};
 
 pub struct FirewallController {
+    pub(crate) initial_policy: Option<crate::readiness::BlockReady>,
     state: DemandProxyState,
     stop: DrainWatcher,
     backend: Box<dyn Backend>,
@@ -69,6 +70,7 @@ impl FirewallController {
             .with_workload_info(&workload_info)
             .build();
         Self {
+            initial_policy: None,
             state,
             stop,
             backend,
@@ -88,15 +90,23 @@ impl FirewallController {
     }
 
     async fn drain_cleanup(&self) {
+        // The app keeps running across native sidecar restarts. Leave the last
+        // policy in the Pod netns until its successor atomically replaces it.
+        if super::private_cgroup() {
+            return;
+        }
         info!("Firewall controller draining, cleaning up rules");
         if let Err(e) = self.backend.cleanup().await {
             error!("Failed to cleanup firewall rules: {}", e);
         }
     }
 
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         if let Err(e) = self.backend.init().await {
             error!("Failed to initialize firewall backend: {}", e);
+            if self.initial_policy.is_some() {
+                drop(self.stop.wait_for_drain().await);
+            }
             return;
         }
 
@@ -109,7 +119,10 @@ impl FirewallController {
             self.metrics
                 .record_apply(result.is_ok(), start.elapsed().as_secs_f64());
             match result {
-                Ok(()) => last_policy_hash = Some(policy_hash),
+                Ok(()) => {
+                    last_policy_hash = Some(policy_hash);
+                    drop(self.initial_policy.take());
+                }
                 Err(e) => error!("Failed to apply initial firewall rules: {}", e),
             }
         }
@@ -156,7 +169,10 @@ impl FirewallController {
                         .rebuild_duration
                         .observe(rebuild_start.elapsed().as_secs_f64());
                     match result {
-                        Ok(()) => last_policy_hash = Some(policy_hash),
+                        Ok(()) => {
+                            last_policy_hash = Some(policy_hash);
+                            drop(self.initial_policy.take());
+                        }
                         Err(e) => error!("Failed to apply firewall rules: {}", e),
                     }
                 }

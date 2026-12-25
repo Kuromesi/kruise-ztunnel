@@ -54,6 +54,7 @@ pub struct IptBackend {
     restore_bin: String,
     netns_path: Option<String>,
     proxy_mark: Option<u32>,
+    pub(super) private_root: bool,
     dns_proxy: bool,
     workload_name: Option<String>,
     workload_namespace: Option<String>,
@@ -66,6 +67,7 @@ impl Default for IptBackend {
             restore_bin: "iptables-restore".to_string(),
             netns_path: None,
             proxy_mark: None,
+            private_root: false,
             dns_proxy: false,
             workload_name: None,
             workload_namespace: None,
@@ -134,10 +136,17 @@ impl IptBackend {
             "-A ISTIO_FW_FILTER_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
                 .to_string(),
         );
-        lines.push(
-            "-A ISTIO_FW_FILTER_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-                .to_string(),
-        );
+        // UDP source ports can be reused while an old allowed flow is tracked.
+        // Keep responses to inbound requests working, but reevaluate outgoing datagrams.
+        if self.private_root {
+            lines.push("-A ISTIO_FW_FILTER_OUT ! -p udp -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT".into());
+            lines.push("-A ISTIO_FW_FILTER_OUT -p udp -m conntrack --ctdir REPLY --ctstate ESTABLISHED,RELATED -j ACCEPT".into());
+        } else {
+            lines.push(
+                "-A ISTIO_FW_FILTER_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+                    .to_string(),
+            );
+        }
         lines.push("-A ISTIO_FW_FILTER_IN -i lo -j ACCEPT".to_string());
         lines.push("-A ISTIO_FW_FILTER_OUT -o lo -j ACCEPT".to_string());
         if let Some(mark) = self.proxy_mark {
@@ -155,6 +164,8 @@ impl IptBackend {
                         .to_string(),
                 );
             }
+        } else if self.private_root {
+            lines.push("-A ISTIO_FW_FILTER_OUT -m cgroup --path / -j RETURN".to_string());
         } else {
             lines.push("-A ISTIO_FW_FILTER_OUT -m owner --uid-owner 1337 -j RETURN".to_string());
             lines.push("-A ISTIO_FW_FILTER_OUT -m owner --gid-owner 1337 -j RETURN".to_string());
@@ -533,6 +544,18 @@ impl Backend for IptBackend {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    #[test]
+    fn private_root_replaces_owner() {
+        let backend = IptBackend {
+            private_root: true,
+            ..Default::default()
+        };
+        let rules = backend.render_ruleset(&RuleSet::default());
+        assert!(rules.contains("-m cgroup --path / -j RETURN"));
+        assert!(rules.contains("-p udp -m conntrack --ctdir REPLY"));
+        assert!(!rules.contains("-m owner"));
+    }
 
     /// Compare rendered output against golden file
     fn assert_golden(actual: &str, golden_name: &str) {

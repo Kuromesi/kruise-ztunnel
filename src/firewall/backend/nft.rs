@@ -91,6 +91,7 @@ struct RenderedRule {
 pub struct NftBackend {
     netns_path: Option<String>,
     proxy_mark: Option<u32>,
+    pub(super) private_root: bool,
     workload_name: Option<String>,
     workload_namespace: Option<String>,
 }
@@ -204,10 +205,18 @@ impl NftBackend {
 
         script.push_str("  chain zt_policy_output {\n");
         script.push_str("    type filter hook output priority -150; policy accept;\n");
-        script.push_str("    ct state established,related accept\n");
+        if self.private_root {
+            // A reused UDP tuple must still pass the current egress policy.
+            script.push_str("    meta l4proto != udp ct state established,related accept\n");
+            script.push_str("    ct direction reply ct state established,related accept\n");
+        } else {
+            script.push_str("    ct state established,related accept\n");
+        }
         script.push_str("    oif lo accept\n");
         if let Some(mark) = self.proxy_mark {
             script.push_str(&format!("    meta mark {} return\n", mark));
+        } else if self.private_root {
+            script.push_str("    socket cgroupv2 level 0 \"/\" return\n");
         } else {
             script.push_str("    meta skuid 1337 return\n");
             script.push_str("    meta skgid 1337 return\n");
@@ -583,6 +592,18 @@ mod tests {
     use ipnet::IpNet;
     use std::ops::RangeInclusive;
     use std::str::FromStr;
+
+    #[test]
+    fn private_root_replaces_owner() {
+        let backend = NftBackend {
+            private_root: true,
+            ..Default::default()
+        };
+        let rules = backend.render_ruleset(&RuleSet::default());
+        assert!(rules.contains("socket cgroupv2 level 0 \"/\" return"));
+        assert!(rules.contains("ct direction reply ct state established,related accept"));
+        assert!(!rules.contains("skuid") && !rules.contains("skgid"));
+    }
 
     fn make_rule(
         name: &str,

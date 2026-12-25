@@ -107,9 +107,12 @@ impl BackendBuilder {
     }
 
     pub fn build(self) -> Box<dyn Backend> {
+        // Only the dedicated sidecar runs in the installer's cgroup namespace.
+        let private_root = self.netns_path.is_none() && super::private_cgroup();
         match self.detected {
             FirewallBackend::Nftables => {
                 let mut b = NftBackend::new();
+                b.private_root = private_root;
                 if let Some(path) = self.netns_path {
                     b = b.in_netns(path);
                 }
@@ -126,6 +129,7 @@ impl BackendBuilder {
                 restore_bin,
             } => {
                 let mut b = IptBackend::new().with_binaries(iptables_bin, restore_bin);
+                b.private_root = private_root;
                 if let Some(path) = self.netns_path {
                     b = b.in_netns(path);
                 }

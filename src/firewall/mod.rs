@@ -37,3 +37,7 @@ pub use inpod::{FirewallEvent, InpodFirewallController};
 pub use types::{
     Direction, FirewallMatch, FirewallProtocol, FirewallRule, PortGroup, RuleAction, RuleSet,
 };
+
+pub(crate) fn private_cgroup() -> bool {
+    std::env::var("AGENTIO_EXCLUDE_OUTBOUND_CGROUPS").as_deref() == Ok("path:/")
+}

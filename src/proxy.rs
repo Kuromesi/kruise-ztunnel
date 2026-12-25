@@ -222,7 +222,7 @@ pub struct Proxy {
     #[cfg(any(test, feature = "testing"))]
     socks5: Option<Socks5>,
     policy_watcher: PolicyWatcher,
-    firewall_controller: Option<FirewallController>,
+    pub(crate) firewall_controller: Option<FirewallController>,
 }
 
 pub struct LocalWorkloadInformation {

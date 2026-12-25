@@ -199,7 +199,12 @@ pub async fn build_with_cert(
             .expect("proxy_workload_information is required for dedicated mode");
         let proxies = proxy_gen.new_proxies_for_dedicated(wli).await?;
         match proxies.proxy {
-            Some(proxy) => {
+            Some(mut proxy) => {
+                if crate::firewall::private_cgroup() {
+                    if let Some(firewall) = &mut proxy.firewall_controller {
+                        firewall.initial_policy = Some(ready.register_task("firewall"));
+                    }
+                }
                 proxy_addresses = Some(proxy.addresses());
 
                 // Run the HBONE proxy in the data plane worker pool.
