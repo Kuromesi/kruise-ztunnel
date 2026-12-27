@@ -80,7 +80,7 @@ impl Server {
                     return Ok(handle_metrics(registry, req).await);
                 }
 
-                if path.starts_with("/app-health/") {
+                if path.starts_with("/app-health/") || path.starts_with("/app-lifecycle/") {
                     return match probe_server {
                         Some(ps) => match ps.handle_app_probe(req).await {
                             Ok(response) => Ok(response),
@@ -152,7 +152,60 @@ fn content_type<T>(req: &Request<T>) -> &str {
         .into()
 }
 
+#[cfg(test)]
 mod test {
+    use super::*;
+    use crate::{config::Address, drain, test_helpers::test_config};
+
+    #[tokio::test]
+    async fn sidecar_forwards_lifecycle_hooks_and_health_probes() -> anyhow::Result<()> {
+        let (_trigger, watcher) = drain::new();
+        let app =
+            hyper_util::Server::bind("app", Address::Localhost(false, 0), watcher.clone(), ())
+                .await?;
+        let port = app.address().port();
+        app.spawn(|_, req| async move {
+            if req.uri().path() == "/start" {
+                return Ok(hyper_util::plaintext_response(
+                    hyper::StatusCode::CREATED,
+                    "x".repeat(12 * 1024),
+                ));
+            }
+            if req.uri().path() == "/stop" {
+                // Kubernetes lifecycle hooks omit timeoutSeconds and can take longer than one second.
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            }
+            Ok(hyper_util::plaintext_response(
+                hyper::StatusCode::OK,
+                req.uri().to_string(),
+            ))
+        });
+
+        let mut config = test_config();
+        config.sidecar_mode = true;
+        config.pod_ip = "127.0.0.1".into();
+        config.kube_app_probes = Some(serde_json::from_value(serde_json::json!({
+            "/app-lifecycle/web/poststartz": {"httpGet": {"port": port, "path": "/start"}},
+            "/app-lifecycle/web/prestopz": {"httpGet": {"port": port, "path": "/stop"}},
+            "/app-health/web/readyz": {"httpGet": {"port": port, "path": "/ready"}, "timeoutSeconds": 1}
+        }))?);
+        let server = Server::new(Arc::new(config), watcher, Registry::default()).await?;
+        let addr = server.address();
+        server.spawn();
+
+        let start = reqwest::get(format!("http://{addr}/app-lifecycle/web/poststartz")).await?;
+        assert_eq!(start.status(), hyper::StatusCode::CREATED);
+        assert_eq!(start.bytes().await?.len(), 10 * 1024);
+        for (path, expected) in [
+            ("/app-lifecycle/web/prestopz", "/stop"),
+            ("/app-health/web/readyz", "/ready"),
+        ] {
+            let response = reqwest::get(format!("http://{addr}{path}")).await?;
+            assert_eq!(response.status(), hyper::StatusCode::OK, "{path}");
+            assert_eq!(response.text().await?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_content_type() {
