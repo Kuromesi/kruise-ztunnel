@@ -165,10 +165,16 @@ mod test {
                 .await?;
         let port = app.address().port();
         app.spawn(|_, req| async move {
-            if req.uri().path() == "/start" {
+            if matches!(req.uri().path(), "/start" | "/live") {
                 return Ok(hyper_util::plaintext_response(
                     hyper::StatusCode::CREATED,
-                    "x".repeat(12 * 1024),
+                    "x".repeat(10 * 1024) + "tail",
+                ));
+            }
+            if req.uri().path() == "/redirect" {
+                return Ok(hyper_util::plaintext_response(
+                    hyper::StatusCode::FOUND,
+                    "redirect".into(),
                 ));
             }
             if req.uri().path() == "/stop" {
@@ -187,17 +193,22 @@ mod test {
         config.kube_app_probes = Some(serde_json::from_value(serde_json::json!({
             "/app-lifecycle/web/poststartz": {"httpGet": {"port": port, "path": "/start"}},
             "/app-lifecycle/web/prestopz": {"httpGet": {"port": port, "path": "/stop"}},
+            "/app-health/web/livez": {"httpGet": {"port": port, "path": "/live"}},
+            "/app-health/web/startupz": {"httpGet": {"port": port, "path": "/redirect"}},
             "/app-health/web/readyz": {"httpGet": {"port": port, "path": "/ready"}, "timeoutSeconds": 1}
         }))?);
         let server = Server::new(Arc::new(config), watcher, Registry::default()).await?;
         let addr = server.address();
         server.spawn();
 
-        let start = reqwest::get(format!("http://{addr}/app-lifecycle/web/poststartz")).await?;
-        assert_eq!(start.status(), hyper::StatusCode::CREATED);
-        assert_eq!(start.bytes().await?.len(), 10 * 1024);
+        for path in ["/app-lifecycle/web/poststartz", "/app-health/web/livez"] {
+            let response = reqwest::get(format!("http://{addr}{path}")).await?;
+            assert_eq!(response.status(), hyper::StatusCode::CREATED, "{path}");
+            assert_eq!(response.bytes().await?, "x".repeat(10 * 1024), "{path}");
+        }
         for (path, expected) in [
             ("/app-lifecycle/web/prestopz", "/stop"),
+            ("/app-health/web/startupz", ""),
             ("/app-health/web/readyz", "/ready"),
         ] {
             let response = reqwest::get(format!("http://{addr}{path}")).await?;

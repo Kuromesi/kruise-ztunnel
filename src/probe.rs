@@ -35,6 +35,8 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 
 const LINGER_TIMEOUT: Duration = Duration::from_secs(1);
+// Match pilot-agent's limit for both health probes and lifecycle hooks.
+const MAX_PROBE_RESPONSE_BYTES: usize = 10 * 1024;
 
 fn default_timeout_seconds() -> i32 {
     1
@@ -373,7 +375,7 @@ impl Server {
         debug!("forwarding headers: {:?}", forwarded_headers);
 
         // Execute the probe
-        let resp = match http_client
+        let mut resp = match http_client
             .get(&url)
             .headers(forwarded_headers)
             .header(header::HOST, final_host)
@@ -394,38 +396,28 @@ impl Server {
             }
         };
 
-        // Kubernetes considers 200-399 as success for HTTP probes
-        let raw_status = resp.status().as_u16();
-        let final_status = if (300..400).contains(&raw_status) {
-            StatusCode::OK
-        } else {
-            StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK)
-        };
+        // Like pilot-agent, report redirects as success without forwarding a Location header.
+        if resp.status().is_redirection() {
+            return crate::hyper_util::empty_response(StatusCode::OK);
+        }
 
-        let body_bytes = if path.starts_with("/app-lifecycle/") {
-            // Match pilot-agent's response limit without buffering a complete hook response.
-            const LIMIT: usize = 10 * 1024;
-            let mut resp = resp;
-            let mut body = Vec::new();
-            while body.len() < LIMIT {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        body.extend_from_slice(&chunk[..chunk.len().min(LIMIT - body.len())]);
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        error!("Reading lifecycle hook response for {path} failed: {err}");
-                        break;
-                    }
+        let mut body = Vec::new();
+        while body.len() < MAX_PROBE_RESPONSE_BYTES {
+            match resp.chunk().await {
+                Ok(Some(mut chunk)) => {
+                    chunk.truncate(MAX_PROBE_RESPONSE_BYTES - body.len());
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    error!("Reading HTTP probe response for {path} failed: {err}");
+                    break;
                 }
             }
-            Bytes::from(body)
-        } else {
-            resp.bytes().await.unwrap_or_default()
-        };
+        }
         Response::builder()
-            .status(final_status)
-            .body(Full::new(body_bytes))
+            .status(resp.status())
+            .body(body.into())
             .unwrap()
     }
 
