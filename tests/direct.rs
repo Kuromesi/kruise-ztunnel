@@ -224,6 +224,130 @@ fn process_metrics_assertions(metrics: &ParsedMetrics) {
     }
 }
 
+#[tokio::test]
+async fn fake_ip_dns_to_hbone_connect() -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use prost::Message;
+    use ztunnel::proxyfactory::ProxyFactory;
+    use ztunnel::tls::mock::{MockServerCertProvider, generate_test_certs};
+    use ztunnel::xds::agentio::extensions::{
+        EgressPolicies, EgressPolicy, EgressPolicyAction, GatewayAddress, PolicyReference,
+    };
+    use ztunnel::xds::istio::workload::{Extension, Workload};
+
+    initialize_telemetry();
+    let dir = tempfile::tempdir()?;
+    let cfg = config::Config {
+        proxy: true,
+        dns_fake_ip_domains: vec!["db.example.com".to_string()],
+        sandbox_state_dir: dir.path().to_path_buf(),
+        ..test_config()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let gateway = Workload {
+        uid: "gateway".into(),
+        name: "gateway".into(),
+        namespace: "default".into(),
+        hostname: "gateway.default.svc.cluster.local".into(),
+        addresses: vec![Bytes::from_static(&[127, 0, 0, 1])],
+        ..Default::default()
+    };
+    let policy = EgressPolicies {
+        egress_policies: vec![EgressPolicy {
+            policy: EgressPolicyAction::Gateway.into(),
+            gateway: Some(GatewayAddress {
+                service: gateway.hostname.clone(),
+                port: listener.local_addr()?.port().into(),
+            }),
+            ..Default::default()
+        }],
+    };
+    let workload = cfg.proxy_workload_information.clone().unwrap();
+    let source = Workload {
+        uid: "client".into(),
+        name: workload.name.clone(),
+        namespace: workload.namespace.clone(),
+        addresses: vec![Bytes::from_static(&[127, 0, 0, 2])],
+        extensions: vec![
+            Extension {
+                name: "egress-policies".into(),
+                config: Some(prost_types::Any {
+                    type_url: "type.googleapis.com/agentio.extensions.EgressPolicies".into(),
+                    value: policy.encode_to_vec(),
+                }),
+            },
+            Extension {
+                name: "traffic-policy-reference".into(),
+                config: Some(prost_types::Any {
+                    type_url: "type.googleapis.com/agentio.extensions.PolicyReference".into(),
+                    value: PolicyReference {
+                        type_url: ztunnel::xds::TRAFFIC_POLICY_TYPE.to_string(),
+                        resources: vec![],
+                    }
+                    .encode_to_vec(),
+                }),
+            },
+        ],
+        ..Default::default()
+    };
+    let state = new_proxy_state(&[source, gateway], &[], &[]);
+    let gateway = state.read().workloads.find_uid(&"gateway".into()).unwrap();
+    let (_shutdown, drain) = ztunnel::drain::new();
+    let proxies = ProxyFactory::new(
+        Arc::new(cfg),
+        state,
+        new_secret_manager(Duration::from_secs(10)),
+        helpers::test_proxy_metrics(),
+        Some(ztunnel::dns::Metrics::new(&mut Default::default())),
+        drain,
+        None,
+    )?
+    .new_proxies_for_dedicated(workload)
+    .await?;
+    let dns = proxies.dns_proxy.unwrap();
+    let proxy = proxies.proxy.unwrap();
+    let dns_addr = dns.udp_address();
+    let socks_addr = proxy.addresses().socks5.unwrap();
+    tokio::spawn(dns.run());
+    tokio::spawn(proxy.run());
+
+    let cert = generate_test_certs(
+        &gateway.identity().into(),
+        Duration::ZERO,
+        Duration::from_secs(60),
+    );
+    let mut tls = ztunnel::hyper_util::tls_server(MockServerCertProvider::new(cert), listener);
+    timeout(Duration::from_secs(5), async {
+        let response = testapp::dns_request(dns_addr, "db.example.com.", true, false).await;
+        assert_eq!(response.answers.len(), 1);
+        let ip = response.answers[0].data.ip_addr().unwrap();
+        assert_eq!(ip, dns::ip("198.18.0.1"));
+        // Pass only the numeric destination, just as an intercepted TCP socket would.
+        let mut stream = testapp::socks5_connect(
+            TcpStream::connect(socks_addr).await?,
+            DestinationAddr::Ip(SocketAddr::new(ip, 6379)),
+        )
+        .await?;
+        let mut conn = h2::server::handshake(tls.next().await.unwrap()).await?;
+        let (req, mut respond) = conn.accept().await.unwrap()?;
+        assert_eq!(req.method(), Method::CONNECT);
+        assert_eq!(
+            req.uri().authority().unwrap().as_str(),
+            "db.example.com:6379"
+        );
+        let mut tx = respond.send_response(http::Response::new(()), false)?;
+        tx.send_data(Bytes::from_static(b"hello"), false)?;
+        let mut greeting = [0; 5];
+        tokio::select! {
+            _ = conn.accept() => panic!("unexpected gateway connection event"),
+            result = stream.read_exact(&mut greeting) => result?,
+        };
+        assert_eq!(&greeting, b"hello");
+        Ok(())
+    })
+    .await?
+}
+
 async fn run_request_test(target: &str, node: &str) {
     initialize_telemetry();
     let echo = tcp::TestServer::new(tcp::Mode::ReadWrite, 0).await;

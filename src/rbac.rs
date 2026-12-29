@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -135,22 +135,50 @@ where
     })
 }
 
+/// A hostname is resolved to IPv4 at the gateway. An indeterminate match
+/// must stop ordered evaluation so a later allow cannot bypass this rule.
+pub(crate) fn matches_destination(cidrs: &[IpNet], ip: Option<IpAddr>) -> Option<bool> {
+    if cidrs.is_empty() {
+        return Some(true);
+    }
+    if let Some(ip) = ip {
+        return Some(cidrs.iter().any(|cidr| cidr.contains(&ip)));
+    }
+    let mut result = Some(false);
+    for cidr in cidrs {
+        if let IpNet::V4(net) = cidr {
+            if net.prefix_len() == 0 {
+                return Some(true);
+            }
+            result = None;
+        }
+    }
+    result
+}
+
 impl Rule {
-    fn matches_tcp(&self, conn: &Connection) -> bool {
-        (self.source_ips.is_empty() || self.source_ips.iter().any(|ip| ip.contains(&conn.src.ip())))
-            && (self.destination_ips.is_empty()
-                || self
-                    .destination_ips
-                    .iter()
-                    .any(|ip| ip.contains(&conn.dst.ip())))
-            && (self.ports.is_empty()
-                || self.ports.iter().any(|port| {
-                    matches!(port.protocol, proto::Protocol::All | proto::Protocol::Tcp)
-                        && port
-                            .range
-                            .as_ref()
-                            .is_none_or(|range| range.contains(&conn.dst.port()))
-                }))
+    fn match_tcp(&self, conn: &Connection, fake_dst: bool) -> Option<Action> {
+        if !self.source_ips.is_empty()
+            && !self.source_ips.iter().any(|ip| ip.contains(&conn.src.ip()))
+        {
+            return None;
+        }
+        if !self.ports.is_empty()
+            && !self.ports.iter().any(|port| {
+                matches!(port.protocol, proto::Protocol::All | proto::Protocol::Tcp)
+                    && port
+                        .range
+                        .as_ref()
+                        .is_none_or(|range| range.contains(&conn.dst.port()))
+            })
+        {
+            return None;
+        }
+        match matches_destination(&self.destination_ips, (!fake_dst).then_some(conn.dst.ip())) {
+            Some(true) => Some(self.action),
+            Some(false) => None,
+            None => Some(Action::Deny),
+        }
     }
 }
 
@@ -247,12 +275,11 @@ impl TrafficPolicy {
 }
 
 impl RuleSet {
-    pub(crate) fn match_tcp(&self, conn: &Connection) -> Option<(usize, Action)> {
+    pub(crate) fn match_tcp(&self, conn: &Connection, fake_dst: bool) -> Option<(usize, Action)> {
         self.rules
             .iter()
             .enumerate()
-            .find(|(_, rule)| rule.matches_tcp(conn))
-            .map(|(index, rule)| (index, rule.action))
+            .find_map(|(index, rule)| rule.match_tcp(conn, fake_dst).map(|action| (index, action)))
     }
 }
 
@@ -265,6 +292,7 @@ fn firewall_ruleset(policy: &TrafficPolicy) -> crate::firewall::RuleSet {
 pub(crate) fn assert_policies<'a>(
     policies: impl Iterator<Item = (&'a str, Option<&'a TrafficPolicy>)> + Clone,
     conn: &Connection,
+    fake_dst: bool,
 ) -> Result<(), crate::proxy::AuthorizationRejectionError> {
     let deny = |name: &str, reason: String| {
         crate::proxy::AuthorizationRejectionError::ExplicitlyDenied(name.into(), reason.into())
@@ -278,7 +306,7 @@ pub(crate) fn assert_policies<'a>(
             continue;
         };
         configured = true;
-        match rules.match_tcp(conn) {
+        match rules.match_tcp(conn, fake_dst) {
             Some((_, Action::Allow)) => return Ok(()),
             Some((index, Action::Deny)) => return Err(deny(name, format!("rule-{index}"))),
             None => {}

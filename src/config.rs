@@ -141,6 +141,7 @@ const _: () =
 const DEFAULT_INPOD_MARK: u32 = 1337;
 
 const ISTIO_META_PREFIX: &str = "ISTIO_META_";
+const DNS_FAKE_IP_DOMAINS: &str = "DNS_FAKE_IP_DOMAINS";
 const DNS_CAPTURE_METADATA: &str = "DNS_CAPTURE";
 const DNS_PROXY_ADDR_METADATA: &str = "DNS_PROXY_ADDR";
 
@@ -258,6 +259,8 @@ pub struct Config {
     pub proxy: bool,
     /// If true, a DNS proxy will be used.
     pub dns_proxy: bool,
+    /// Exact external names served as synthetic IPv4 addresses in dedicated mode.
+    pub dns_fake_ip_domains: Vec<String>,
 
     pub window_size: u32,
     pub connection_window_size: u32,
@@ -873,6 +876,11 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
             .get(DNS_CAPTURE_METADATA)
             .is_none_or(|value| value.to_lowercase() == "true"),
 
+        dns_fake_ip_domains: parse::<String>(DNS_FAKE_IP_DOMAINS)?
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.split(',').map(|name| name.trim().to_owned()).collect())
+            .unwrap_or_default(),
+
         pool_max_streams_per_conn: parse_default(
             POOL_MAX_STREAMS_PER_CONNECTION,
             DEFAULT_POOL_MAX_STREAMS_PER_CONNECTION,
@@ -1141,6 +1149,14 @@ fn validate_config(cfg: Config) -> Result<Config, Error> {
         )));
     }
 
+    if !cfg.dns_fake_ip_domains.is_empty()
+        && (cfg.proxy_mode != ProxyMode::Dedicated || !cfg.proxy || !cfg.dns_proxy)
+    {
+        return Err(Error::InvalidState(format!(
+            "{DNS_FAKE_IP_DOMAINS} requires dedicated mode with both DNS and HBONE proxies enabled"
+        )));
+    }
+
     if cfg.dns_proxy && cfg.xds_on_demand {
         return Err(Error::ProxyConfig(anyhow!(
             "DNS proxy does not currently support on-demand mode"
@@ -1356,6 +1372,30 @@ pub mod tests {
     use super::*;
 
     static SANDBOX_WATCHER_DEBOUNCE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn fake_ip_requires_dedicated_dns_and_tcp_proxies() {
+        let mut cfg = crate::test_helpers::test_config();
+        assert!(cfg.dns_fake_ip_domains.is_empty());
+        cfg.dns_fake_ip_domains = vec!["db.example.com".into()];
+        assert!(validate_config(cfg.clone()).is_ok());
+        for invalid in [
+            Config {
+                proxy_mode: ProxyMode::Shared,
+                ..cfg.clone()
+            },
+            Config {
+                dns_proxy: false,
+                ..cfg.clone()
+            },
+            Config {
+                proxy: false,
+                ..cfg
+            },
+        ] {
+            assert!(validate_config(invalid).is_err());
+        }
+    }
 
     #[test]
     fn sandbox_preparation_accepts_shared_and_dedicated_modes() {

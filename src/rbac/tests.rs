@@ -1017,3 +1017,38 @@ async fn workload_references_recheck_tcp_and_firewall() {
     assert!(state.assert_rbac(&ctx).await.is_ok());
     assert!(firewall().0.rules.is_empty());
 }
+
+#[test]
+fn fake_ip_cannot_skip_an_earlier_destination_rule() {
+    let rules = |action| TrafficPolicy {
+        egress: Some(RuleSet {
+            rules: vec![
+                Rule {
+                    action,
+                    source_ips: vec![],
+                    destination_ips: vec!["10.0.0.0/8".parse().unwrap()],
+                    ports: vec![PortMatch {
+                        protocol: proto::Protocol::Tcp,
+                        range: Some(6379..=6379),
+                    }],
+                },
+                Rule {
+                    action: Action::Allow,
+                    source_ips: vec![],
+                    destination_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                    ports: vec![],
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+    let conn = connection("192.0.2.1:50000", "198.18.0.1:6379");
+    for action in [Action::Allow, Action::Deny] {
+        let p = rules(action);
+        let check =
+            |c: &Connection, fake| assert_policies(std::iter::once(("test", Some(&p))), c, fake);
+        assert!(check(&conn, false).is_ok());
+        assert!(check(&conn, true).is_err());
+        assert!(check(&connection("192.0.2.1:50000", "198.18.0.1:443"), true).is_ok());
+    }
+}

@@ -460,6 +460,9 @@ pub struct DemandProxyState {
 
     #[serde(skip_serializing)]
     dns_resolver: TokioResolver,
+
+    #[serde(skip_serializing)]
+    pub(crate) fake_ips: Option<Arc<crate::dns::fake_ip::FakeIpTable>>,
 }
 
 impl DemandProxyState {
@@ -490,6 +493,7 @@ impl DemandProxyState {
             state,
             demand,
             dns_resolver,
+            fake_ips: None,
             metrics,
         }
     }
@@ -530,7 +534,14 @@ impl DemandProxyState {
                 .get_for_workload(&selected.uid, &workload.uid)
                 .map_err(|_| denied(&selected.uid))?;
         }
-        rbac::assert_policies(workload.traffic_policies(&state.policies), &ctx.conn)
+        let fake_dst = self.fake_ips.is_some()
+            && ctx.conn.direction == rbac::Direction::Outbound
+            && crate::dns::fake_ip::FakeIpTable::contains(ctx.conn.dst.ip());
+        rbac::assert_policies(
+            workload.traffic_policies(&state.policies),
+            &ctx.conn,
+            fake_dst,
+        )
     }
 
     // Select a workload IP, with DNS resolution if needed

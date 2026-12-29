@@ -1,4 +1,5 @@
 // Copyright Istio Authors
+// Modifications Copyright 2026 The Kruise Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +15,7 @@
 
 use hickory_proto::op::ResponseCode;
 use hickory_proto::rr::rdata::{A, AAAA, CNAME};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::system_conf::read_system_conf;
 use hickory_server::Server as HickoryServer;
@@ -599,6 +600,24 @@ impl Resolver for Store {
         let requested_name = Name::from(query.name().clone());
         trace!("incoming request {requested_name:?}");
         let Some(service_match) = self.find_server(&client, &requested_name) else {
+            // Match only the original question, never an alias with a search suffix removed.
+            if let Some(table) = self.state.fake_ips.as_ref()
+                && query.query_class() == DNSClass::IN
+                && let Some(ip) = table.lookup(&requested_name.to_ascii())
+            {
+                self.metrics.increment(&DnsRequest {
+                    request,
+                    source: Some(&client),
+                });
+                // IPv4-only mapping: forwarding AAAA would let clients use the real address.
+                let records = if record_type == RecordType::A {
+                    vec![to_record(requested_name, RData::A(A(ip)))]
+                } else {
+                    vec![]
+                };
+                access_log(request, Some(&client), "fake IP", records.len());
+                return Ok(Answer::new(records, true));
+            }
             trace!("unknown host, forwarding");
             // Unknown host. Forward to the upstream resolver.
             let result = self.forward(Some(&client), request).await;
@@ -1458,6 +1477,61 @@ mod tests {
         }
         let stream = futures::stream::iter(tasks).buffer_unordered(10);
         let _ = stream.collect::<Vec<_>>().await;
+    }
+
+    #[tokio::test]
+    async fn fake_ips_only_answer_exact_external_address_queries() {
+        let (state, local_workload) = state();
+        let mut store = Store::new(
+            "cluster.local".into(),
+            state,
+            forwarder(),
+            test_metrics(),
+            local_workload,
+            None,
+            true,
+        );
+        let query = |host, ty| req(n(host), ip("192.0.2.1"), ty);
+        let db = query("DB.example.com.", RecordType::A);
+        assert!(matches!(
+            store.lookup(&db).await,
+            Err(LookupError::ResponseCode(ResponseCode::NXDomain))
+        ));
+
+        let table = dns::fake_ip::FakeIpTable::for_test(&["db.example.com", "www.google.com"]);
+        store.state.fake_ips = Some(Arc::new(table));
+        let answer = store.lookup(&db).await.unwrap();
+        assert!(answer.is_authoritative());
+        let records: Vec<_> = answer.record_iter().collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].data, RData::A(A(ipv4("198.18.0.1"))));
+        assert_eq!(records[0].ttl, 30);
+
+        let v6 = query("db.example.com.", RecordType::AAAA);
+        let answer = store.lookup(&v6).await.unwrap();
+        assert!(answer.is_authoritative());
+        assert_eq!(answer.record_iter().count(), 0);
+
+        let service = query("www.google.com.", RecordType::A);
+        let answer = store.lookup(&service).await.unwrap();
+        assert_eq!(
+            answer.record_iter().next().unwrap().data,
+            RData::A(A(ipv4("1.1.1.1")))
+        );
+
+        let mut chaos = new_message(n("db.example.com."), RecordType::A);
+        chaos.queries[0].query_class = DNSClass::CH;
+        for request in [
+            query("db.example.com.ns1.svc.cluster.local.", RecordType::A),
+            query("other.example.com.", RecordType::A),
+            query("db.example.com.", RecordType::TXT),
+            server_request(&chaos, db.src(), Protocol::Udp),
+        ] {
+            assert!(matches!(
+                store.lookup(&request).await,
+                Err(LookupError::ResponseCode(ResponseCode::NXDomain))
+            ));
+        }
     }
 
     #[tokio::test]

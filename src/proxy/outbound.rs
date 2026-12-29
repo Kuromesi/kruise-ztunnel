@@ -24,6 +24,7 @@ use tokio::sync::watch;
 
 use tracing::{Instrument, debug, error, info, info_span, trace_span};
 
+use crate::dns::fake_ip::FakeIpTable;
 use crate::extensions::extensions::{EgressPolicies, EgressPolicy, EgressPolicyAction};
 use crate::identity::Identity;
 use crate::proxy::connection_manager::{ConnectionAttributes, ConnectionContext};
@@ -473,10 +474,28 @@ impl OutboundConnection {
         context: &SandboxContext,
         target: &SocketAddr,
     ) -> Option<Result<Request, Error>> {
-        let matched = match_source_egress_policy(source_workload, target)
-            .map(|policy| (policy.policy, policy.gateway.clone()));
-        let (action, gateway) = matched?;
-        match action {
+        let destination = if let Some(table) = &self.pi.state.fake_ips
+            && FakeIpTable::contains(target.ip())
+        {
+            if self.pi.sandbox_manager.is_some() && context.sandbox.is_none() {
+                return Some(Err(Error::EgressPolicyDenied(*target)));
+            }
+            let Some(hostname) = table.hostname(target.ip()) else {
+                return Some(Err(Error::EgressPolicyDenied(*target)));
+            };
+            HboneAddress::SvcHostname(hostname, target.port())
+        } else {
+            HboneAddress::SocketAddr(*target)
+        };
+        let matched = match_source_egress_policy(source_workload, &destination);
+        // Synthetic addresses must never fall through to a direct socket.
+        if matches!(destination, HboneAddress::SvcHostname(..))
+            && !matched.is_some_and(|p| p.policy == EgressPolicyAction::Gateway)
+        {
+            return Some(Err(Error::EgressPolicyDenied(*target)));
+        }
+        let policy = matched?;
+        match policy.policy {
             EgressPolicyAction::Passthrough => {
                 debug!("egress policy matched passthrough for target {target}");
                 None
@@ -484,7 +503,7 @@ impl OutboundConnection {
             EgressPolicyAction::Deny => Some(Err(Error::EgressPolicyDenied(*target))),
             EgressPolicyAction::Gateway => {
                 debug!("egress policy matched gateway action for target {target}");
-                let gw_address = match gateway.as_ref() {
+                let gw_address = match policy.gateway.as_ref() {
                     Some(gw) => gw,
                     None => return Some(Err(Error::EgressPolicyGatewayMissing(*target))),
                 };
@@ -503,7 +522,7 @@ impl OutboundConnection {
                     protocol: OutboundProtocol::HBONE,
                     source: source_workload.clone(),
                     sandbox_context: context.clone(),
-                    hbone_target_destination: Some(HboneAddress::SocketAddr(*target)),
+                    hbone_target_destination: Some(destination),
                     actual_destination_workload: Some(waypoint.workload),
                     actual_destination,
                     upstream_sans,
@@ -556,7 +575,7 @@ struct Request {
 
 fn match_source_egress_policy<'a>(
     source_workload: &'a Workload,
-    target: &SocketAddr,
+    target: &HboneAddress,
 ) -> Option<&'a EgressPolicy> {
     // Routing is always selected from the source Workload, including Sandbox traffic.
     let policies = source_workload.egress_policies.as_ref()?;
@@ -577,23 +596,21 @@ fn match_source_egress_policy<'a>(
 pub(crate) fn match_egress_policy<'a>(
     policies: &'a EgressPolicies,
     source_namespace: &str,
-    target: &SocketAddr,
+    target: &HboneAddress,
 ) -> Option<&'a EgressPolicy> {
-    policies.policies.iter().find(|policy| {
-        let ns_ok = policy.namespaces.is_empty() || policy.namespaces.contains(source_namespace);
-        if !ns_ok {
-            return false;
+    for policy in &policies.policies {
+        if !policy.namespaces.is_empty() && !policy.namespaces.contains(source_namespace) {
+            continue;
         }
-        let cidr_ok = policy.match_cidrs.is_empty()
-            || policy
-                .match_cidrs
-                .iter()
-                .any(|cidr| cidr.contains(&target.ip()));
-        if !cidr_ok {
-            return false;
+        if !policy.match_ports.is_empty() && !policy.match_ports.contains(&target.port()) {
+            continue;
         }
-        policy.match_ports.is_empty() || policy.match_ports.iter().any(|p| *p == target.port())
-    })
+        if !crate::rbac::matches_destination(&policy.match_cidrs, target.ip())? {
+            continue;
+        }
+        return Some(policy);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -738,7 +755,12 @@ mod tests {
             .get_workload()
             .await
             .unwrap();
-        for target in ["127.0.0.2:80", "127.0.0.3:80", "203.0.113.1:80"] {
+        for target in [
+            "127.0.0.2:80",
+            "127.0.0.3:80",
+            "203.0.113.1:80",
+            "198.18.0.1:80",
+        ] {
             let target: SocketAddr = target.parse().unwrap();
             let direct = outbound
                 .build_request(source.clone(), Default::default(), target)
@@ -799,6 +821,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fake_ip_connect_requires_a_gateway_and_preserves_the_sandbox() {
+        use crate::state::workload::{
+            GatewayAddress, NamespacedHostname, gatewayaddress::Destination,
+        };
+        let gateway = XdsAddressType::Workload(XdsWorkload {
+            uid: "egress-gateway".into(),
+            namespace: "ns".into(),
+            hostname: "egress.ns".into(),
+            addresses: vec![Bytes::from_static(&[127, 0, 0, 10])],
+            ..Default::default()
+        });
+        let mut outbound = outbound_with_resources(vec![gateway]);
+        Arc::get_mut(&mut outbound.pi).unwrap().state.fake_ips =
+            Some(Arc::new(FakeIpTable::for_test(&["db.example.com"])));
+        let route = EgressPolicy {
+            namespaces: Default::default(),
+            match_cidrs: vec!["0.0.0.0/0".parse().unwrap()],
+            match_ports: vec![5432],
+            policy: EgressPolicyAction::Gateway,
+            gateway: Some(GatewayAddress {
+                destination: Destination::Hostname(NamespacedHostname {
+                    namespace: "ns".into(),
+                    hostname: "egress.ns".into(),
+                }),
+                hbone_mtls_port: 15008,
+            }),
+        };
+        let source = |policies| {
+            Arc::new(Workload {
+                egress_policies: Some(EgressPolicies { policies }),
+                ..crate::test_helpers::test_default_workload()
+            })
+        };
+        let context = SandboxContext {
+            sandbox: Some(Arc::new(Sandbox {
+                uid: "sandbox-a".into(),
+                workload_uid: None,
+            })),
+            ..Default::default()
+        };
+        let target = "198.18.0.1:5432".parse().unwrap();
+        let remote = "127.0.0.1:12345".parse().unwrap();
+        let deny = EgressPolicy {
+            policy: EgressPolicyAction::Deny,
+            gateway: None,
+            ..route.clone()
+        };
+        let deny_cidr = EgressPolicy {
+            match_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            ..deny.clone()
+        };
+        let workload = source(vec![
+            EgressPolicy {
+                match_ports: vec![443],
+                ..deny_cidr.clone()
+            },
+            route.clone(),
+        ]);
+        let req = outbound
+            .build_request(workload.clone(), context.clone(), target)
+            .await
+            .unwrap();
+        assert_eq!(req.protocol, OutboundProtocol::HBONE);
+        assert_eq!(req.actual_destination, "127.0.0.10:15008".parse().unwrap());
+        let request = outbound.create_hbone_request(remote, &req);
+        assert_eq!(request.method(), hyper::Method::CONNECT);
+        assert_eq!(request.uri().authority().unwrap(), "db.example.com:5432");
+        assert_eq!(request.headers()[sandbox::SANDBOX_ID_HEADER], "sandbox-a");
+        assert!(matches!(
+            outbound.create_connect_udp_request(remote, &req).await,
+            Err(Error::UnsupportedFeature(_))
+        ));
+
+        let real_ip = "192.0.2.1:5432".parse().unwrap();
+        let req = outbound
+            .build_request(workload.clone(), context.clone(), real_ip)
+            .await
+            .unwrap();
+        assert_eq!(
+            req.hbone_target_destination,
+            Some(HboneAddress::SocketAddr(real_ip))
+        );
+        for addr in ["198.18.0.2:5432", "198.18.0.1:5433"] {
+            assert!(matches!(
+                outbound
+                    .build_request(workload.clone(), context.clone(), addr.parse().unwrap())
+                    .await,
+                Err(Error::EgressPolicyDenied(_))
+            ));
+        }
+        for policies in [
+            vec![],
+            vec![deny.clone()],
+            vec![EgressPolicy {
+                policy: EgressPolicyAction::Passthrough,
+                ..deny
+            }],
+            vec![deny_cidr, route.clone()],
+            vec![EgressPolicy {
+                match_cidrs: vec!["198.18.0.0/15".parse().unwrap()],
+                ..route
+            }],
+        ] {
+            assert!(matches!(
+                outbound
+                    .build_request(source(policies), context.clone(), target)
+                    .await,
+                Err(Error::EgressPolicyDenied(_))
+            ));
+        }
+        let manager = sandbox::SandboxManager::new(
+            outbound.pi.state.clone(),
+            outbound.pi.local_workload_information.workload_info(),
+        );
+        Arc::get_mut(&mut outbound.pi).unwrap().sandbox_manager = Some(Arc::new(manager));
+        assert!(matches!(
+            outbound
+                .build_request(workload, Default::default(), target)
+                .await,
+            Err(Error::EgressPolicyDenied(_))
+        ));
     }
 
     #[tokio::test]
@@ -1059,13 +1205,13 @@ mod tests {
     mod match_egress_policy_tests {
         use super::super::{match_egress_policy, match_source_egress_policy};
         use crate::extensions::extensions::{EgressPolicies, EgressPolicy, EgressPolicyAction};
+        use crate::proxy::HboneAddress;
         use crate::test_helpers::test_default_workload;
         use ipnet::IpNet;
         use std::collections::HashSet;
-        use std::net::SocketAddr;
 
-        fn target(addr: &str) -> SocketAddr {
-            addr.parse().expect("valid SocketAddr")
+        fn target(addr: &str) -> HboneAddress {
+            HboneAddress::SocketAddr(addr.parse().expect("valid SocketAddr"))
         }
 
         fn cidr(s: &str) -> IpNet {

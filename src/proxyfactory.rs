@@ -47,7 +47,7 @@ pub struct ProxyFactory {
 impl ProxyFactory {
     pub fn new(
         config: Arc<config::Config>,
-        state: DemandProxyState,
+        mut state: DemandProxyState,
         cert_manager: Arc<SecretManager>,
         proxy_metrics: Arc<Metrics>,
         dns_metrics: Option<dns::Metrics>,
@@ -104,6 +104,15 @@ impl ProxyFactory {
         } else {
             None
         };
+
+        // Load only at dedicated proxy startup, before DNS or traffic can use the addresses.
+        if !config.dns_fake_ip_domains.is_empty() {
+            state.fake_ips = Some(Arc::new(dns::fake_ip::FakeIpTable::load(
+                &config.sandbox_state_dir,
+                &config.dns_fake_ip_domains,
+                &config.cluster_domain,
+            )?));
+        }
 
         Ok(ProxyFactory {
             config,

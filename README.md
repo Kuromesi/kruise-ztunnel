@@ -45,6 +45,38 @@ continue with Workload policies and carry no Sandbox identity or metadata.
 Token readiness retries both missing files and cached empty files without waiting
 for a watcher update. Token formats and explicit RPC preparation remain unchanged.
 
+## DNS fake IPs for outbound TCP
+
+On a dedicated sidecar that already captures DNS and outbound TCP, set the
+following variables and restart ztunnel. An empty or unset `DNS_FAKE_IP_DOMAINS`
+disables the feature.
+
+```sh
+PROXY_MODE=dedicated
+ISTIO_META_DNS_CAPTURE=true
+DNS_FAKE_IP_DOMAINS=db.example.com,redis.example.com
+SANDBOX_STATE_DIR=/var/lib/ztunnel/sandbox
+```
+
+The list accepts exact external names. Local services take precedence. A queries
+for a listed name return an address from `198.18.0.0/15` with a 30-second TTL.
+AAAA queries return an empty answer. Reserve this range for ztunnel and include
+it in TCP capture. Other names and record types keep their usual handling.
+
+For example, a TCP connection to the address returned for `db.example.com` on
+port 6379 sends HBONE `CONNECT db.example.com:6379`. Configure a matching
+`Gateway` egress policy and enable `enableHostnameConnect` on the Agentio gateway.
+The gateway resolves the absolute name to IPv4. The mapping grants no access
+by itself. Unknown addresses in the pool, missing gateway routes and unprepared
+sandboxes with the sandbox manager enabled fail closed. A rule that needs the
+real destination IP also blocks the connection. Port-only rules and
+`0.0.0.0/0` work. UDP hostname forwarding is unsupported.
+
+Mount a private writable volume at `SANDBOX_STATE_DIR`. A per-Pod `emptyDir`
+keeps `fake-ip.json` across sidecar restarts. Removed addresses stay reserved.
+When restoring an application checkpoint, restore the same mapping before
+starting ztunnel. Losing this file can redirect a cached address to another name.
+
 ## Sandbox metadata header
 
 Token files are JSON objects with nonempty string fields `accessToken` and
